@@ -9,15 +9,62 @@
   </head>
 
   <body>
-    <header class="toolbar">
-      <strong>Nexdesk</strong>
-      <span class="hint">Prototip 1 — yerel ekran yakalama</span>
-      <button id="toggle">Başlat</button>
-      <span id="fps">– fps</span>
-    </header>
-    <main class="viewer">
-      <img id="screen" alt="Ekran görüntüsü burada görünecek" />
-      <p id="error"></p>
-    </main>
+    <!-- Ana ekran: iki mod -->
+    <section id="home" class="home">
+      <h1>Nexdesk</h1>
+
+      <div class="cards">
+        <div class="card">
+          <h2>Bu bilgisayarı paylaş</h2>
+          <p class="muted">Başka bir bilgisayar bu ekranı görüp kontrol edebilsin.</p>
+
+          <div id="host-off">
+            <button id="host-start">Paylaşımı başlat</button>
+          </div>
+
+          <div id="host-on" hidden>
+            <dl class="info">
+              <dt>Adres</dt>
+              <dd id="host-addr" class="mono"></dd>
+              <dt>Parola</dt>
+              <dd id="host-pass" class="mono big"></dd>
+            </dl>
+            <p id="host-status" class="status"></p>
+            <button id="host-stop" class="danger">Paylaşımı durdur</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Başka bilgisayara bağlan</h2>
+          <p class="muted">Paylaşım yapan bilgisayarın adresini ve parolasını gir.</p>
+          <form id="connect-form">
+            <label>
+              Adres
+              <input id="addr" placeholder="192.168.1.20" autocomplete="off" required />
+            </label>
+            <label>
+              Parola
+              <input id="pass" placeholder="6 haneli parola" autocomplete="off" required />
+            </label>
+            <button type="submit" id="connect-btn">Bağlan</button>
+          </form>
+          <p id="connect-error" class="error"></p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Uzak ekran -->
+    <section id="remote" class="remote" hidden>
+      <header class="toolbar">
+        <strong>Nexdesk</strong>
+        <span id="remote-addr" class="muted"></span>
+        <span class="spacer"></span>
+        <span id="fps" class="muted">– fps</span>
+        <button id="disconnect" class="danger">Bağlantıyı kes</button>
+      </header>
+      <div class="screen-wrap">
+        <canvas id="screen" tabindex="0"></canvas>
+      </div>
+    </section>
   </body>
 </html>

@@ -1,8 +1,17 @@
 //! Ekran yakalama: birincil monitörün görüntüsünü alıp JPEG'e sıkıştırır.
 
-use base64::{engine::general_purpose::STANDARD, Engine as _};
 use jpeg_encoder::{ColorType, Encoder};
 use xcap::Monitor;
+
+/// Birincil monitörün masaüstündeki konumu ve boyutu.
+/// Fare koordinatlarını (0–1) gerçek ekran koordinatına çevirmek için kullanılır.
+#[derive(Debug, Clone, Copy)]
+pub struct Geometry {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
 
 /// Birincil monitörü bulur (yoksa ilk monitörü döner).
 fn primary_monitor() -> Result<Monitor, String> {
@@ -17,14 +26,34 @@ fn primary_monitor() -> Result<Monitor, String> {
     fallback.ok_or_else(|| "Hiç monitör bulunamadı".to_string())
 }
 
+pub fn primary_geometry() -> Result<Geometry, String> {
+    let m = primary_monitor()?;
+    let err = |e: xcap::XCapError| format!("Monitör bilgisi okunamadı: {e}");
+    Ok(Geometry {
+        x: m.x().map_err(err)?,
+        y: m.y().map_err(err)?,
+        width: m.width().map_err(err)?,
+        height: m.height().map_err(err)?,
+    })
+}
+
+/// İmlecin monitör içindeki konumu (0–1). İmleç bu monitörde değilse `None`.
+pub fn cursor_position(geo: &Geometry) -> Option<(f32, f32)> {
+    use mouse_position::mouse_position::Mouse;
+    let Mouse::Position { x, y } = Mouse::get_mouse_position() else {
+        return None;
+    };
+    let nx = (x - geo.x) as f32 / geo.width as f32;
+    let ny = (y - geo.y) as f32 / geo.height as f32;
+    ((0.0..=1.0).contains(&nx) && (0.0..=1.0).contains(&ny)).then_some((nx, ny))
+}
+
 /// Birincil ekranı yakalar ve verilen kalitede (1-100) JPEG baytları döner.
 pub fn capture_jpeg(quality: u8) -> Result<Vec<u8>, String> {
-    let t0 = std::time::Instant::now();
     let monitor = primary_monitor()?;
     let rgba = monitor
         .capture_image()
         .map_err(|e| format!("Ekran yakalanamadı: {e}"))?;
-    let t_capture = t0.elapsed();
     let (w, h) = rgba.dimensions();
 
     // jpeg-encoder RGBA'yı doğrudan alır (alfayı yok sayar); ayrı bir RGB
@@ -34,17 +63,5 @@ pub fn capture_jpeg(quality: u8) -> Result<Vec<u8>, String> {
     Encoder::new(&mut buf, quality.clamp(1, 100))
         .encode(rgba.as_raw(), w as u16, h as u16, ColorType::Rgba)
         .map_err(|e| format!("JPEG sıkıştırma hatası: {e}"))?;
-    eprintln!(
-        "[capture] {w}x{h} yakalama {:?}, sıkıştırma {:?}, {} KB",
-        t_capture,
-        t0.elapsed() - t_capture,
-        buf.len() / 1024
-    );
     Ok(buf)
-}
-
-/// Arayüzde <img> ile göstermek için data URL üretir.
-pub fn capture_data_url(quality: u8) -> Result<String, String> {
-    let jpeg = capture_jpeg(quality)?;
-    Ok(format!("data:image/jpeg;base64,{}", STANDARD.encode(jpeg)))
 }

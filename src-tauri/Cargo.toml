@@ -24,8 +24,14 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 xcap = "0.10.1"
 image = "0.25.10"
-base64 = "0.23.1"
 jpeg-encoder = { version = "0.7.1", features = ["simd"] }
+tokio = { version = "1.54.2", features = ["net", "io-util", "sync", "time", "macros", "rt-multi-thread"] }
+enigo = "0.6.1"
+hmac = "0.13.0"
+sha2 = "0.11.3"
+rand = "0.10.5"
+local-ip-address = "0.6.15"
+mouse_position = "0.1.4"
 
 # Geliştirme modunda da kütüphaneleri optimize derle: ekran yakalama ve
 # JPEG sıkıştırma optimizasyonsuz çok yavaş (~1 fps). Kendi kodumuz hızlı
