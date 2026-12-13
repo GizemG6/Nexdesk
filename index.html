@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="tr">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="stylesheet" href="/src/styles.css" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Nexdesk</title>
+    <script type="module" src="/src/main.ts" defer></script>
+  </head>
+
+  <body>
+    <header class="toolbar">
+      <strong>Nexdesk</strong>
+      <span class="hint">Prototip 1 — yerel ekran yakalama</span>
+      <button id="toggle">Başlat</button>
+      <span id="fps">– fps</span>
+    </header>
+    <main class="viewer">
+      <img id="screen" alt="Ekran görüntüsü burada görünecek" />
+      <p id="error"></p>
+    </main>
+  </body>
+</html>
