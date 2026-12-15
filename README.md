@@ -28,7 +28,7 @@ A lightweight, open remote desktop app for Windows and macOS, written in Rust + 
 2. The viewer asks the relay for that ID; the relay joins the two connections.
 3. Both apps run the TLS + SPAKE2 handshake over the joined stream, exactly as on the LAN.
 
-A detailed technical analysis with diagrams (in Turkish) is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+A detailed technical analysis with diagrams is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ### Development
 
@@ -93,7 +93,7 @@ Windows ve macOS için açık, hafif bir uzak masaüstü uygulaması. Rust + [Ta
 2. Viewer relay'den bu kimliği ister; relay iki bağlantıyı birleştirir.
 3. İki uygulama, birleşen bağlantı üzerinden TLS + SPAKE2 el sıkışmasını yerel ağdakiyle aynı şekilde yapar.
 
-Diyagramlarla ayrıntılı teknik analiz: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Diyagramlarla ayrıntılı teknik analiz: [docs/ARCHITECTURE.tr.md](docs/ARCHITECTURE.tr.md).
 
 ### Geliştirme
 

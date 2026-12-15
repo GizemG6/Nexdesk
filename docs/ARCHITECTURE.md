@@ -1,113 +1,115 @@
-# Nexdesk teknik analiz
+# Nexdesk technical analysis
 
-Paylaşan bilgisayarın ekranı saniyede yaklaşık 15 JPEG kare olarak, uçtan uca şifreli bir tünelle diğer bilgisayara akar. Fare ve klavye olayları ters yönde gider. Bilgisayarlar aynı ağdaysa doğrudan, farklı ağlardaysa relay sunucusu üzerinden bağlanır.
+**English · [Türkçe](ARCHITECTURE.tr.md)**
 
-| Kod | Kare başına CPU | Kare hızı | Ağa giden parola |
+The sharing computer's screen streams to the other computer at about 15 JPEG frames per second through an end-to-end encrypted tunnel. Mouse and keyboard events travel the other way. Computers on the same network connect directly; computers on different networks connect through the relay server.
+
+| Code | CPU per frame | Frame rate | Password bytes sent over the network |
 |---|---|---|---|
-| 2.281 satır (Rust + TS, testler dahil) | ≈58 ms (yakalama + sıkıştırma) | ~15 fps (gerçek test) | 0 bayt |
+| 2,281 lines (Rust + TS, including tests) | ≈58 ms (capture + compression) | ~15 fps (real-world test) | 0 |
 
-## İçindekiler
+## Contents
 
-1. [Mimari](#1-mimari)
-2. [Uygulama katmanları](#2-uygulama-katmanları)
-3. [Bir karenin yolculuğu](#3-bir-karenin-yolculuğu)
-4. [Fare ve klavye](#4-fare-ve-klavye)
-5. [Güvenlik: TLS + SPAKE2 + kanal bağlama](#5-güvenlik-tls--spake2--kanal-bağlama)
-6. [Relay sunucusu](#6-relay-sunucusu)
-7. [Mesaj biçimleri](#7-mesaj-biçimleri)
-8. [Eşzamanlılık](#8-eşzamanlılık)
-9. [Modül haritası](#9-modül-haritası)
-10. [Zaman aşımları ve sınırlar](#10-zaman-aşımları-ve-sınırlar)
-11. [Testler](#11-testler)
-12. [Bilinen sınırlar ve sıradaki adımlar](#12-bilinen-sınırlar-ve-sıradaki-adımlar)
+1. [Architecture](#1-architecture)
+2. [Application layers](#2-application-layers)
+3. [The journey of a frame](#3-the-journey-of-a-frame)
+4. [Mouse and keyboard](#4-mouse-and-keyboard)
+5. [Security: TLS + SPAKE2 + channel binding](#5-security-tls--spake2--channel-binding)
+6. [Relay server](#6-relay-server)
+7. [Wire formats](#7-wire-formats)
+8. [Concurrency](#8-concurrency)
+9. [Module map](#9-module-map)
+10. [Timeouts and limits](#10-timeouts-and-limits)
+11. [Tests](#11-tests)
+12. [Known limitations and next steps](#12-known-limitations-and-next-steps)
 
 ---
 
-## 1. Mimari
+## 1. Architecture
 
 ```mermaid
 flowchart LR
-    subgraph H["Ev PC · Host"]
-        H1["xcap · ekran yakalama"]
+    subgraph H["Home PC · Host"]
+        H1["xcap · screen capture"]
         H2["jpeg-encoder · SIMD"]
-        H3["enigo · fare/klavye"]
+        H3["enigo · mouse/keyboard"]
         H4["rustls + spake2"]
     end
-    subgraph V["Diğer PC · Viewer"]
-        V1["canvas · kare çizimi"]
-        V2["imleci kendisi çizer"]
-        V3["olayları yakalar"]
+    subgraph V["Other PC · Viewer"]
+        V1["canvas · frame drawing"]
+        V2["draws the cursor itself"]
+        V3["captures input events"]
         V4["rustls + spake2"]
     end
-    R(["Relay sunucusu<br/>TCP :7071<br/>yalnızca bayt taşır"])
+    R(["Relay server<br/>TCP :7071<br/>only copies bytes"])
 
-    H -- "dışarı giden bağlantı" --> R
-    V -- "dışarı giden bağlantı" --> R
-    H == "Frame: [imleç x,y][JPEG] ~15 fps<br/>(TLS ile şifreli)" ==> V
-    V == "Input: JSON fare/klavye<br/>(TLS ile şifreli)" ==> H
-    H -. "aynı ağdaysa: doğrudan TCP :7070" .- V
+    H -- "outgoing connection" --> R
+    V -- "outgoing connection" --> R
+    H == "Frame: [cursor x,y][JPEG] ~15 fps<br/>(TLS encrypted)" ==> V
+    V == "Input: JSON mouse/keyboard<br/>(TLS encrypted)" ==> H
+    H -. "same network: direct TCP :7070" .- V
 ```
 
-- **Host** ekranı paylaşır. Her oturumda yeni 6 haneli bir parola üretir. Kalıcı 9 haneli bir cihaz kimliği vardır.
-- **Viewer** kimlik ya da IP ile ve parolayla bağlanır.
-- **Relay** iki tarafı buluşturur ve aradaki baytları taşır. Trafik uçtan uca şifreli olduğu için içeriği göremez.
+- **Host** shares its screen. It generates a new 6-digit password for every session and has a permanent 9-digit device ID.
+- **Viewer** connects with an ID or IP address plus the password.
+- **Relay** brings the two sides together and copies the bytes between them. The traffic is end-to-end encrypted, so the relay cannot see its content.
 
-## 2. Uygulama katmanları
+## 2. Application layers
 
-Tauri 2, işletim sisteminin kendi web görünümünü (Windows'ta WebView2, macOS'ta WKWebView) pencere olarak kullanır. Arayüz TypeScript ile, asıl işi yapan çekirdek Rust ile yazılmıştır. İkisi arasındaki tek yol Tauri'nin IPC köprüsüdür.
+Tauri 2 uses the operating system's own web view (WebView2 on Windows, WKWebView on macOS) as the window. The UI is written in TypeScript; the core that does the real work is written in Rust. The only path between them is Tauri's IPC bridge.
 
 ```mermaid
 flowchart TB
-    UI["<b>Arayüz</b><br/>index.html · main.ts · styles.css<br/>paylaş/bağlan kartları, canvas, fps, olay yakalama"]
-    IPC["<b>Tauri köprüsü</b><br/>komutlar: start_host · stop_host · connect · disconnect · send_input<br/>Channel: ham kare baytları<br/>olaylar: host-status · relay-status · viewer-closed"]
-    CORE["<b>Rust çekirdeği</b> (src-tauri/src)<br/>lib · host · viewer · capture · input · protocol · secure · relay · identity"]
+    UI["<b>UI</b><br/>index.html · main.ts · styles.css<br/>share/connect cards, canvas, fps, input capture"]
+    IPC["<b>Tauri bridge</b><br/>commands: start_host · stop_host · connect · disconnect · send_input<br/>Channel: raw frame bytes<br/>events: host-status · relay-status · viewer-closed"]
+    CORE["<b>Rust core</b> (src-tauri/src)<br/>lib · host · viewer · capture · input · protocol · secure · relay · identity"]
     UI <--> IPC <--> CORE
 ```
 
-Kareler arayüze JSON olarak değil, `InvokeResponseBody::Raw` ile ham bayt olarak gider. Böylece her karede base64 dönüşümü ve kopyası yapılmaz.
+Frames reach the UI as raw bytes via `InvokeResponseBody::Raw`, not as JSON. This avoids a base64 conversion and an extra copy for every frame.
 
-## 3. Bir karenin yolculuğu
+## 3. The journey of a frame
 
 ```mermaid
 flowchart LR
-    A["Yakalama<br/>xcap, GDI<br/><b>~35 ms</b>"] --> B["Sıkıştırma<br/>jpeg-encoder q60<br/><b>~23 ms</b>"]
-    B --> C["Çerçeveleme<br/>8 B imleç + 5 B başlık"]
-    C --> D["TLS şifreleme<br/>rustls"]
-    D --> E["Ağ<br/>LAN veya relay"]
-    E --> F["Channel<br/>ham bayt"]
-    F --> G["createImageBitmap<br/>+ canvas + imleç"]
+    A["Capture<br/>xcap, GDI<br/><b>~35 ms</b>"] --> B["Compression<br/>jpeg-encoder q60<br/><b>~23 ms</b>"]
+    B --> C["Framing<br/>8 B cursor + 5 B header"]
+    C --> D["TLS encryption<br/>rustls"]
+    D --> E["Network<br/>LAN or relay"]
+    E --> F["Channel<br/>raw bytes"]
+    F --> G["createImageBitmap<br/>+ canvas + cursor"]
 ```
 
-| Adım | Ne yapar | Süre |
+| Step | What it does | Time |
 |---|---|---|
-| Yakalama | `capture_jpeg`: `xcap` birincil monitörü RGBA olarak alır (Windows'ta GDI) | ~35 ms (ölçüldü) |
-| Sıkıştırma | `jpeg-encoder` SIMD ile, kalite 60. RGBA'yı doğrudan alır, ayrı RGB dönüşümü yapılmaz | ~23 ms (ölçüldü) |
-| Çerçeveleme | `encode_frame` imleç başlığını ekler, `write_message` uzunluk ve etiketi ekler | ihmal edilir |
-| Şifreleme | rustls (ring) | ölçülmedi |
-| Ağ | LAN'da doğrudan, relay'de iki TCP bağlantısı arasında kopyalanır | bağlantıya bağlı |
-| Çizim | UI `createImageBitmap` ile çözer, canvas'a çizer, üstüne imleci çizer | ölçülmedi |
+| Capture | `capture_jpeg`: `xcap` grabs the primary monitor as RGBA (GDI on Windows) | ~35 ms (measured) |
+| Compression | `jpeg-encoder` with SIMD, quality 60. It takes RGBA directly, so no separate RGB conversion | ~23 ms (measured) |
+| Framing | `encode_frame` adds the cursor header; `write_message` adds the length and tag | negligible |
+| Encryption | rustls (ring) | not measured |
+| Network | Direct on the LAN; through the relay it is copied between two TCP connections | depends on the path |
+| Drawing | The UI decodes with `createImageBitmap`, draws onto the canvas, then draws the cursor on top | not measured |
 
-> **Neden 15 fps?** Yazma döngüsü 30 fps'e ayarlıdır: 33 ms'lik tik, kaçırılan tikler atlanır. Ama yakalama ve sıkıştırma aynı `spawn_blocking` içinde art arda çalışır ve birlikte yaklaşık 58 ms sürer. Bu da üst sınırı yaklaşık 17 fps yapar. Testte görülen 15 fps bununla tutarlı. Darboğaz ağ değil; GDI yakalama ve JPEG sıkıştırma.
+> **Why 15 fps?** The write loop targets 30 fps: a 33 ms tick, with missed ticks skipped. But capture and compression run back to back in the same `spawn_blocking` call and together take about 58 ms. That caps the rate at about 17 fps, which matches the 15 fps seen in testing. The bottleneck is not the network but GDI capture and JPEG compression.
 
-- **Gecikme birikmez:** UI çizim yaparken yeni kareler gelirse yalnızca en sonuncusu saklanır (`pending`), eskiler atılır.
-- **İmleç ayrı taşınır:** Ekran görüntüsünde imleç yoktur. Host imlecin yerini 0–1 aralığında iki `f32` olarak karenin başına koyar; imleç ekran dışındaysa −1 yazar. UI imleci kendisi çizer ve yerel imleci `cursor: none` ile gizler.
+- **Latency does not build up:** If new frames arrive while the UI is drawing, only the latest one is kept (`pending`) and older ones are dropped.
+- **The cursor travels separately:** The captured image contains no cursor. The host puts the cursor position at the start of each frame as two `f32` values in the 0–1 range, or −1 when the cursor is off screen. The UI draws the cursor itself and hides the local one with `cursor: none`.
 
-## 4. Fare ve klavye
+## 4. Mouse and keyboard
 
-Koordinatlar piksel olarak değil, 0–1 arası oran olarak gider. Böylece iki ekranın çözünürlüğü farklı olsa da tıklama doğru yere düşer.
+Coordinates are sent as 0–1 ratios, not pixels. That way a click lands in the right place even when the two screens have different resolutions.
 
 ```mermaid
 sequenceDiagram
     participant UI as Canvas (main.ts)
     participant VR as Viewer (Rust)
-    participant HR as Host okuyucusu
-    participant IT as Girdi iş parçacığı (enigo)
-    UI->>UI: requestAnimationFrame ile kısma, 0–1 oranına çevirme
-    UI->>VR: invoke("send_input", olay)
-    VR->>VR: input_tx (tokio, sınırsız kanal)
-    VR->>HR: Input mesajı (etiket 5, JSON), şifreli
+    participant HR as Host reader
+    participant IT as Input thread (enigo)
+    UI->>UI: throttle with requestAnimationFrame, convert to 0–1
+    UI->>VR: invoke("send_input", event)
+    VR->>VR: input_tx (tokio, unbounded channel)
+    VR->>HR: Input message (tag 5, JSON), encrypted
     HR->>IT: std mpsc
-    IT->>IT: 0–1 → monitör pikseli, olayı uygula
+    IT->>IT: 0–1 → monitor pixels, apply event
 ```
 
 ```json
@@ -117,90 +119,90 @@ sequenceDiagram
 {"type":"key","key":"Enter","down":true}
 ```
 
-- Klavye olayları yalnızca canvas odaktayken gönderilir. Tarayıcının `KeyboardEvent.key` değeri gider ve `map_key` bunu enigo tuşuna çevirir. Tek karakterler `Key::Unicode` olur, tanınmayan tuşlar atlanır.
-- enigo tek ve ayrı bir iş parçacığında çalışır, çünkü macOS'ta iş parçacıkları arasında taşınamaz.
+- Keyboard events are sent only while the canvas has focus. The browser's `KeyboardEvent.key` value is sent, and `map_key` turns it into an enigo key. Single characters become `Key::Unicode`; unrecognized keys are skipped.
+- enigo runs on a single dedicated thread because on macOS it cannot be moved between threads.
 
-## 5. Güvenlik: TLS + SPAKE2 + kanal bağlama
+## 5. Security: TLS + SPAKE2 + channel binding
 
-Her paylaşımda Host kendine özel, kendinden imzalı yeni bir TLS sertifikası üretir. Sertifikayı bir otorite doğrulamaz; bunun yerine parola ile sertifika birbirine bağlanır. Bu mantığın tamamı `secure.rs` içindedir.
+For every sharing session the host generates a new self-signed TLS certificate. No certificate authority verifies it. Instead, the password and the certificate are bound together. All of this logic lives in `secure.rs`.
 
 ```mermaid
 sequenceDiagram
     participant V as Viewer
     participant H as Host
-    V->>H: TCP bağlantısı (doğrudan veya relay)
-    Note over V,H: TLS el sıkışması · Host oturuma özel sertifika üretir
-    V->>H: Pake(viewer mesajı)
-    H->>V: Pake(host mesajı)
-    Note over V,H: İki taraf da oturum anahtarını hesaplar (parolalar eşitse anahtar aynı olur)
-    V->>H: Confirm = HMAC(anahtar, "viewer" ‖ sertifika parmak izi)
-    alt parola doğru
-        H->>V: Confirm = HMAC(anahtar, "host" ‖ parmak izi)
-        loop oturum
+    V->>H: TCP connection (direct or through the relay)
+    Note over V,H: TLS handshake · host uses a per-session certificate
+    V->>H: Pake(viewer message)
+    H->>V: Pake(host message)
+    Note over V,H: Both sides derive the session key (same key only if the passwords match)
+    V->>H: Confirm = HMAC(key, "viewer" ‖ certificate fingerprint)
+    alt correct password
+        H->>V: Confirm = HMAC(key, "host" ‖ fingerprint)
+        loop session
             H->>V: Frame
             V->>H: Input
         end
-    else parola yanlış
-        H->>V: AuthResult(false), ardından 2 sn bekleme
+    else wrong password
+        H->>V: AuthResult(false), then a 2 s delay
     end
 ```
 
-| Saldırı | Ne olur |
+| Attack | What happens |
 |---|---|
-| Ağı dinlemek | Sadece TLS ile şifrelenmiş veri görülür. SPAKE2 mesajları parolayı içermez; kaydedilmiş bir oturumdan parola çevrimdışı denenerek bulunamaz. |
-| Araya girmek (relay dahil) | Saldırgan kendi sertifikasını gösterirse Viewer'ın gördüğü parmak izi Host'unkinden farklı olur. Onay HMAC'leri tutmaz ve Viewer "Host kimliği doğrulanamadı" der. |
-| Parola tahmini | Her yanlış denemede 2 sn beklenir ve Host aynı anda tek bağlantıya bakar. Bir milyon olasılığın hepsini denemek yaklaşık 23 gün sürer. Parola da her oturumda değişir. |
-| Tekrar oynatma | Viewer ve Host onayları farklı etiketlerle hesaplanır (`"nexdesk v1 confirm viewer"` / `"nexdesk v1 confirm host"`). Viewer'ın onayı Host onayı yerine kullanılamaz. |
+| Eavesdropping | Only TLS-encrypted data is visible. The SPAKE2 messages do not contain the password, and the password cannot be brute-forced offline from a recorded session. |
+| Man in the middle (including the relay) | If an attacker presents their own certificate, the fingerprint the viewer sees differs from the host's. The confirmation HMACs do not match and the viewer reports that the host's identity could not be verified. |
+| Password guessing | Each wrong attempt costs a 2 s delay, and the host handles one connection at a time. Trying all one million combinations would take about 23 days, and the password changes every session. |
+| Replay | Viewer and host confirmations use different labels (`"nexdesk v1 confirm viewer"` / `"nexdesk v1 confirm host"`). The viewer's confirmation cannot be passed off as the host's. |
 
-## 6. Relay sunucusu
+## 6. Relay server
 
-Modemler dışarıdan gelen bağlantıyı içerideki bilgisayara iletmez, ama içeriden dışarıya açılan bağlantılara izin verir. Bu yüzden iki taraf da relay'e kendisi bağlanır. Host iki tür bağlantı açar: sürekli açık duran bir **kontrol** bağlantısı ve her izleyici için yeni bir **veri** bağlantısı.
+Routers do not forward incoming connections to computers inside the network, but they do allow connections opened from inside. So both sides connect to the relay themselves. The host opens two kinds of connections: one long-lived **control** connection, and a new **data** connection for each viewer.
 
 ```mermaid
 sequenceDiagram
-    participant HC as Host kontrol
-    participant HD as Host veri
+    participant HC as Host control
+    participant HD as Host data
     participant R as Relay :7071
     participant V as Viewer
-    HC->>R: Register{id, gizli anahtar}
+    HC->>R: Register{id, secret}
     R->>HC: Registered
-    loop her 20 sn
+    loop every 20 s
         HC->>R: Ping
         R->>HC: Pong
     end
     V->>R: Connect{id}
-    R->>HC: Incoming(jeton)
-    HD->>R: Accept{jeton}
+    R->>HC: Incoming(token)
+    HD->>R: Accept{token}
     R->>V: Paired
-    Note over HD,V: copy_bidirectional · bundan sonra TLS + SPAKE2 uçtan uca
+    Note over HD,V: copy_bidirectional · from here on TLS + SPAKE2 run end to end
 ```
 
-- **Kalıcı kimlik:** `identity.rs` ilk açılışta 9 haneli bir kimlik ve 16 baytlık bir gizli anahtar üretir. İkisini uygulama veri klasöründe `device.json` dosyasına yazar.
-- **Kimlik çalınamaz:** Relay bir kimliği, o kimlikle ilk kaydolan cihazın gizli anahtarına bağlar. Başka bir anahtarla gelen `IdTaken` hatası alır. Aynı cihaz ağ değiştirdiğinde kimliğini geri alabilir.
-- **Kötüye kullanım sınırları:** IP başına dakikada en çok 60 bağlantı, toplamda en çok 4096 eşzamanlı bağlantı. Eşleştirme jetonu rastgele 64 bittir; bilinmeyen bir jeton gelirse bağlantı hemen kapatılır.
-- **Kopma ve yeniden bağlanma:** Host 20 saniyede bir Ping atar; bu, modemin NAT kaydını da açık tutar. 60 saniye yanıt gelmezse bağlantı ölü sayılır ve 10 saniye sonra yeniden denenir.
+- **Permanent ID:** On first launch `identity.rs` generates a 9-digit ID and a 16-byte secret, and saves both to `device.json` in the app data folder.
+- **IDs cannot be hijacked:** The relay binds an ID to the secret of the first device that registered it. A device with a different secret gets `IdTaken`. The same device can take its ID back after a network change.
+- **Abuse limits:** At most 60 connections per minute per IP, and at most 4096 concurrent connections in total. Pairing tokens are random 64-bit values; an unknown token closes the connection immediately.
+- **Dropouts and reconnecting:** The host pings every 20 s, which also keeps the router's NAT mapping open. If no answer arrives for 60 s the connection is considered dead and is retried after 10 s.
 
-## 7. Mesaj biçimleri
+## 7. Wire formats
 
-Hepsi big-endian. Relay mesajları sabit boyutludur ve tam boyutunda okunur. Bu sayede `Paired`'dan sonra relay fazladan tek bir bayt bile tüketmez.
+All values are big-endian. Relay messages have a fixed size and are read at exactly that size, so after `Paired` the relay does not consume a single extra byte.
 
-**Uygulama mesajı** (`protocol.rs`)
+**App message** (`protocol.rs`)
 
 ```
 ┌──────────────┬───────────┬──────────────────┐
-│ uzunluk u32  │ etiket u8 │ yük (değişken)   │
+│ length u32   │ tag u8    │ payload (varies) │
 │ 4 B          │ 1 B       │                  │
 └──────────────┴───────────┴──────────────────┘
 ```
 
-Etiketler: `1` Pake · `2` Confirm (32 B) · `3` AuthResult (1 B) · `4` Frame · `5` Input (JSON).
-Bir mesaj doğrulama sırasında en çok 1024 B, sonrasında en çok 32 MB olabilir.
+Tags: `1` Pake · `2` Confirm (32 B) · `3` AuthResult (1 B) · `4` Frame · `5` Input (JSON).
+A message can be at most 1024 B during authentication and at most 32 MB afterwards.
 
-**Frame yükü** (`encode_frame`)
+**Frame payload** (`encode_frame`)
 
 ```
 ┌──────────────┬──────────────┬──────────────────┐
-│ imleç x f32  │ imleç y f32  │ JPEG             │
+│ cursor x f32 │ cursor y f32 │ JPEG             │
 │ 4 B          │ 4 B          │                  │
 └──────────────┴──────────────┴──────────────────┘
 ```
@@ -209,131 +211,131 @@ Bir mesaj doğrulama sırasında en çok 1024 B, sonrasında en çok 32 MB olabi
 
 ```
 ┌────────┬────────┬──────────────────┬──────────────────┐
-│ "NXR1" │ tür    │ id / jeton u64   │ gizli anahtar    │
+│ "NXR1" │ kind   │ id / token u64   │ secret           │
 │ 4 B    │ 1 B    │ 8 B              │ 16 B             │
 └────────┴────────┴──────────────────┴──────────────────┘
 ```
 
-Tür: `1` Register · `2` Connect · `3` Accept. Gizli anahtar yalnızca Register'da doludur.
+Kind: `1` Register · `2` Connect · `3` Accept. The secret is only filled in for Register.
 
-**Relay paketi** (9 B)
+**Relay packet** (9 B)
 
 ```
 ┌────────┬──────────────────┐
-│ kod    │ değer u64        │
+│ code   │ value u64        │
 │ 1 B    │ 8 B              │
 └────────┴──────────────────┘
 ```
 
-Kodlar: `1` Ping · `2` Pong · `3` Registered · `4` Incoming(jeton) · `5` Paired · `6` Error (IdTaken, NotFound, Timeout, RateLimited, BadRequest).
+Codes: `1` Ping · `2` Pong · `3` Registered · `4` Incoming(token) · `5` Paired · `6` Error (IdTaken, NotFound, Timeout, RateLimited, BadRequest).
 
-`relay/src/proto.rs` tek bir dosyadır. Relay onu normal bir modül olarak derler, uygulama ise `#[path]` ile dahil eder. Böylece iki taraf her zaman aynı protokolü kullanır.
+`relay/src/proto.rs` is a single file. The relay compiles it as a normal module and the app includes it with `#[path]`, so both sides always speak the same protocol.
 
-## 8. Eşzamanlılık
+## 8. Concurrency
 
-Ağ işleri tokio görevlerinde, işlemciyi yoran yakalama işi `spawn_blocking` havuzunda, girdi ise kendi iş parçacığında çalışır. Bir oturumda okuyucu ya da yazıcıdan biri hata verirse `tokio::select!` ikisini birden durdurur.
+Network work runs in tokio tasks, CPU-heavy capture runs in the `spawn_blocking` pool, and input has its own thread. If either the reader or the writer of a session fails, `tokio::select!` stops both.
 
 ```mermaid
 flowchart TB
     subgraph Host["Host · start_host"]
-        L["accept_lan<br/>TCP :7070"] --> Q[["kuyruk · mpsc(4)<br/>aynı anda tek izleyici"]]
-        RL["relay::host_link<br/>kontrol + Ping, Incoming → veri bağlantısı"] --> Q
-        Q --> S["serve → handle_client<br/>TLS, SPAKE2, oturum"]
-        S --> RD["reader: Input → std mpsc → girdi iş parçacığı (enigo)"]
-        S --> WR["writer: 33 ms tik → spawn_blocking(yakala + JPEG) → Frame"]
+        L["accept_lan<br/>TCP :7070"] --> Q[["queue · mpsc(4)<br/>one viewer at a time"]]
+        RL["relay::host_link<br/>control + Ping, Incoming → data connection"] --> Q
+        Q --> S["serve → handle_client<br/>TLS, SPAKE2, session"]
+        S --> RD["reader: Input → std mpsc → input thread (enigo)"]
+        S --> WR["writer: 33 ms tick → spawn_blocking(capture + JPEG) → Frame"]
     end
     subgraph Viewer["Viewer · connect"]
-        C["connect_direct / relay::viewer_connect"] --> HS["handshake (10 sn sınırı)"]
-        HS --> T["oturum görevi (ViewerConn)"]
+        C["connect_direct / relay::viewer_connect"] --> HS["handshake (10 s limit)"]
+        HS --> T["session task (ViewerConn)"]
         T --> VR["reader: Frame → Channel → UI"]
         T --> VW["writer: input_rx ← send_input → Input"]
-        T -.-> VC(["viewer-closed olayı"])
+        T -.-> VC(["viewer-closed event"])
     end
 ```
 
-## 9. Modül haritası
+## 9. Module map
 
-Satır sayılarına testler dahildir.
+Line counts include tests.
 
-| Dosya | Satır | Görev |
+| File | Lines | Responsibility |
 |---|---:|---|
-| **Arayüz** | | |
-| `src/main.ts` | 271 | Paylaş/bağlan akışı, kare çizim döngüsü, imleç çizimi, fare/klavye yakalama, relay ayarı |
-| `src/styles.css` | 115 | Koyu tema, kartlar, uzak ekran düzeni |
-| `index.html` | 84 | Ana ekran ve uzak ekran iskeleti |
-| **Rust çekirdeği** (`src-tauri/src`) | | |
-| `secure.rs` | 233 | TLS yapılandırması, oturum sertifikası, SPAKE2, kanal bağlama onayları |
-| `relay.rs` | 173 | Host: relay kaydı, ping, yeniden bağlanma · Viewer: kimlikle bağlanma |
-| `host.rs` | 162 | LAN dinleyicisi, bağlantı kuyruğu, doğrulama, kare ve girdi döngüleri |
-| `lib.rs` | 128 | Tauri komutları, uygulama durumu, yerel IP listesi |
-| `protocol.rs` | 121 | Mesaj biçimi, `InputEvent`, okuma/yazma, boyut sınırları |
-| `viewer.rs` | 118 | Doğrudan veya relay üzerinden bağlanma, el sıkışma, kare iletimi |
-| `input.rs` | 112 | Girdi iş parçacığı, koordinat dönüşümü, tuş eşleme |
-| `identity.rs` | 102 | Kalıcı 9 haneli kimlik ve gizli anahtar |
-| `capture.rs` | 67 | Monitör bulma, ekran yakalama, JPEG, imleç konumu |
-| `main.rs` | 6 | Giriş noktası |
-| **Relay sunucusu** (`relay/src`) | | |
-| `main.rs` | 357 | Kayıt, eşleştirme, bayt kopyalama, hız sınırı |
-| `proto.rs` | 232 | Ortak relay protokolü (uygulama da kullanır) |
+| **UI** | | |
+| `src/main.ts` | 271 | Share/connect flow, frame drawing loop, cursor drawing, mouse/keyboard capture, relay setting |
+| `src/styles.css` | 115 | Dark theme, cards, remote screen layout |
+| `index.html` | 84 | Home screen and remote screen markup |
+| **Rust core** (`src-tauri/src`) | | |
+| `secure.rs` | 233 | TLS configuration, per-session certificate, SPAKE2, channel-binding confirmations |
+| `relay.rs` | 173 | Host: relay registration, pings, reconnecting · Viewer: connecting by ID |
+| `host.rs` | 162 | LAN listener, connection queue, authentication, frame and input loops |
+| `lib.rs` | 128 | Tauri commands, app state, local IP list |
+| `protocol.rs` | 121 | Message format, `InputEvent`, reading/writing, size limits |
+| `viewer.rs` | 118 | Connecting directly or through the relay, handshake, frame forwarding |
+| `input.rs` | 112 | Input thread, coordinate mapping, key mapping |
+| `identity.rs` | 102 | Permanent 9-digit ID and secret |
+| `capture.rs` | 67 | Finding the monitor, screen capture, JPEG, cursor position |
+| `main.rs` | 6 | Entry point |
+| **Relay server** (`relay/src`) | | |
+| `main.rs` | 357 | Registration, pairing, byte copying, rate limiting |
+| `proto.rs` | 232 | Shared relay protocol (also used by the app) |
 
-## 10. Zaman aşımları ve sınırlar
+## 10. Timeouts and limits
 
-| Nerede | Ne | Değer |
+| Where | What | Value |
 |---|---|---:|
-| Viewer | Doğrudan TCP bağlantısı | 5 sn |
-| Viewer | TLS + SPAKE2, toplam | 10 sn |
-| Host | Her doğrulama aşaması | 10 sn |
-| Host | Yanlış parola cezası | 2 sn |
-| Protokol | Doğrulama mesajı, en çok | 1024 B |
-| Protokol | Mesaj, en çok | 32 MB |
-| Host | Kare hızı tavanı / JPEG kalitesi | 30 fps / 60 |
-| Relay | İlk mesajı (Hello) bekleme | 10 sn |
-| Relay | Sessiz kalan host'u düşürme | 60 sn |
-| Relay | Eşleştirme bekleme (Viewer tarafında 20 sn) | 15 sn |
-| Host | Ping aralığı / yeniden deneme | 20 sn / 10 sn |
-| Relay | IP başına bağlantı | 60 / dk |
-| Relay | Eşzamanlı bağlantı | 4096 |
+| Viewer | Direct TCP connection | 5 s |
+| Viewer | TLS + SPAKE2, total | 10 s |
+| Host | Each authentication stage | 10 s |
+| Host | Wrong password penalty | 2 s |
+| Protocol | Authentication message, max | 1024 B |
+| Protocol | Message, max | 32 MB |
+| Host | Frame rate cap / JPEG quality | 30 fps / 60 |
+| Relay | Wait for the first message (Hello) | 10 s |
+| Relay | Drop a silent host | 60 s |
+| Relay | Pairing wait (20 s on the viewer side) | 15 s |
+| Host | Ping interval / retry delay | 20 s / 10 s |
+| Relay | Connections per IP | 60 / min |
+| Relay | Concurrent connections | 4096 |
 
-## 11. Testler
+## 11. Tests
 
-14 ayrı test var. Protokol testleri hem uygulamada hem relay'de çalıştığı için toplamda 17 test çalıştırılıyor (uygulamada 9, relay'de 8).
+There are 14 distinct tests. The protocol tests run in both the app and the relay, so 17 tests run in total (9 in the app, 8 in the relay).
 
-| Modül | Neyi doğrular |
+| Module | What it checks |
 |---|---|
-| `secure` | Aynı parola ve sertifikayla onaylar tutar |
-| `secure` | Yanlış parola reddedilir |
-| `secure` | Farklı sertifika (araya giren biri) reddedilir |
-| `secure` | Viewer onayı, Host onayı yerine kullanılamaz |
-| `identity` | Kimlik biçimlendirme ve ayrıştırma |
-| `identity` | Kimlik, uygulama yeniden başlatılınca aynı kalır |
-| `proto` | Hello ve paketler kodlanıp çözülünce aynı kalır, yanlış başlık (magic) reddedilir (3 test) |
-| `relay` | Eşleştirme ve iki yönlü bayt kopyalama |
-| `relay` | Bilinmeyen kimlik → `NotFound` |
-| `relay` | Kimlik gizli anahtarla korunur |
-| `relay` | Bilinmeyen jeton → bağlantı kapatılır |
-| `relay` | Geçersiz kimlik → `BadRequest` |
+| `secure` | Confirmations match with the same password and certificate |
+| `secure` | A wrong password is rejected |
+| `secure` | A different certificate (man in the middle) is rejected |
+| `secure` | The viewer's confirmation cannot be used as the host's |
+| `identity` | ID formatting and parsing |
+| `identity` | The ID stays the same after the app restarts |
+| `proto` | Hello and packets survive encoding and decoding; a wrong magic header is rejected (3 tests) |
+| `relay` | Pairing and copying bytes in both directions |
+| `relay` | Unknown ID → `NotFound` |
+| `relay` | IDs are protected by the secret |
+| `relay` | Unknown token → connection closed |
+| `relay` | Invalid ID → `BadRequest` |
 
 ```sh
-cd src-tauri && cargo test --lib   # uygulama
+cd src-tauri && cargo test --lib   # app
 cd relay && cargo test             # relay
 ```
 
-## 12. Bilinen sınırlar ve sıradaki adımlar
+## 12. Known limitations and next steps
 
-**Sınırlar**
+**Limitations**
 
-- Yalnızca birincil monitör paylaşılıyor.
-- Her kare tam ekran bir JPEG; değişmeyen bölgeler de tekrar gönderiliyor. Trafik tahminen oturum başına 1–3 MB/s.
-- Aynı anda yalnızca bir izleyici bağlanabiliyor. İkinci izleyici kuyrukta bekliyor ve doğrulama süresi dolunca hata alıyor.
-- Relay üzerinden bağlanan izleyicinin IP adresi host'a ulaşmıyor.
-- Relay henüz bir sunucuda çalışmıyor; adresi elle girmek gerekiyor.
-- macOS sürümü henüz derlenip denenmedi. macOS'ta ekran kaydı ve erişilebilirlik izinleri gerekecek.
-- Kurulum dosyaları kod imzalı değil, bu yüzden Windows SmartScreen uyarı verebilir.
+- Only the primary monitor is shared.
+- Every frame is a full-screen JPEG, so unchanged regions are sent again. Traffic is roughly 1–3 MB/s per session (estimate).
+- Only one viewer can be connected at a time. A second viewer waits in the queue and gets an error when the authentication timeout expires.
+- The host does not see the IP address of a viewer connecting through the relay.
+- The relay is not running on a server yet; its address has to be entered by hand.
+- The macOS build has not been compiled or tested yet. It will need screen recording and accessibility permissions.
+- The installers are not code-signed, so Windows SmartScreen may show a warning.
 
-**Sıradaki adımlar**
+**Next steps**
 
-1. Relay'i bir VPS'e kurmak, varsayılan relay adresini ayarlamak ve iki farklı ağdan gerçek test yapmak.
-2. DXGI / ScreenCaptureKit ile yakalama ve H.264 video. Kare hızını işlemci darboğazından kurtarır, trafiği tahminen 5–10 kat azaltır.
-3. Hole punching: mümkünse iki bilgisayar relay olmadan doğrudan bağlanır, olmazsa relay kullanılır.
-4. `ring` yerine `aws-lc-rs`: kuantum sonrası TLS anahtar değişimi için.
-5. Çoklu monitör, pano paylaşımı ve dosya transferi.
+1. Deploy the relay to a VPS, set it as the default relay address, and test from two different networks.
+2. DXGI / ScreenCaptureKit capture and H.264 video. This removes the CPU bottleneck on frame rate and should cut traffic by roughly 5–10×.
+3. Hole punching: connect the two computers directly when possible, and fall back to the relay otherwise.
+4. `aws-lc-rs` instead of `ring`, for post-quantum TLS key exchange.
+5. Multiple monitors, clipboard sharing and file transfer.
