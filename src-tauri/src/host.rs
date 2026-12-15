@@ -1,12 +1,13 @@
-//! Host mode: listens on a TCP port, authenticates the connecting Viewer with
-//! the password, streams screen frames and applies incoming mouse/keyboard events.
+//! Host mode: accepts Viewers (on the LAN port or through the relay), authenticates
+//! them with the password, streams screen frames and applies incoming mouse/keyboard events.
 
 use crate::secure::{Fingerprint, Pake};
 use crate::{capture, input, protocol::*};
 use serde::Serialize;
-use std::{io, net::SocketAddr, time::Duration};
+use std::{io, time::Duration};
 use tauri::{AppHandle, Emitter};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
 use tokio_rustls::TlsAcceptor;
 
 /// Send at most this many frames per second (avoid burning CPU for nothing).
@@ -39,23 +40,39 @@ pub struct HostConfig {
     pub fingerprint: Fingerprint,
 }
 
-/// Accepts connections one after another; serves a single Viewer at a time.
-pub async fn serve(listener: TcpListener, config: HostConfig, app: AppHandle) {
-    emit(&app, HostStatus::Waiting);
+/// A connection from a Viewer, either directly over the LAN or joined by the relay.
+pub struct Incoming {
+    pub stream: TcpStream,
+    /// Shown in the UI ("who connected").
+    pub peer: String,
+}
+
+/// Accepts LAN connections and queues them for [`serve`].
+pub async fn accept_lan(listener: TcpListener, incoming: mpsc::Sender<Incoming>) {
     loop {
-        let (stream, peer) = match listener.accept().await {
-            Ok(x) => x,
+        match listener.accept().await {
+            Ok((stream, peer)) => {
+                if incoming.send(Incoming { stream, peer: peer.to_string() }).await.is_err() {
+                    return;
+                }
+            }
             Err(e) => {
                 eprintln!("[host] accept failed: {e}");
-                continue;
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
-        };
-        let peer_s = peer.to_string();
-        let reason = match handle_client(stream, peer, &config, &app).await {
+        }
+    }
+}
+
+/// Serves queued connections one after another: a single Viewer at a time.
+pub async fn serve(mut incoming: mpsc::Receiver<Incoming>, config: HostConfig, app: AppHandle) {
+    emit(&app, HostStatus::Waiting);
+    while let Some(Incoming { stream, peer }) = incoming.recv().await {
+        let reason = match handle_client(stream, &peer, &config, &app).await {
             Ok(()) => "connection closed".to_string(),
             Err(e) => e.to_string(),
         };
-        emit(&app, HostStatus::Disconnected { peer: peer_s, reason });
+        emit(&app, HostStatus::Disconnected { peer, reason });
         emit(&app, HostStatus::Waiting);
     }
 }
@@ -67,7 +84,7 @@ fn timed_out() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "authentication timed out")
 }
 
-async fn handle_client(stream: TcpStream, peer: SocketAddr, config: &HostConfig, app: &AppHandle) -> io::Result<()> {
+async fn handle_client(stream: TcpStream, peer: &str, config: &HostConfig, app: &AppHandle) -> io::Result<()> {
     stream.set_nodelay(true)?;
 
     // --- TLS ---

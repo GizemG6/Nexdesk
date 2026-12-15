@@ -75,6 +75,11 @@ input:focus { outline: 2px solid #3b82f6; border-color: transparent; }
 .info dd { margin: 0; user-select: text; }
 .info .big { font-size: 24px; letter-spacing: 3px; }
 
+.settings { width: 100%; max-width: 760px; margin-top: 20px; font-size: 13px; color: #9aa0a6; }
+.settings summary { cursor: pointer; user-select: none; }
+.settings label { margin-top: 10px; max-width: 360px; }
+.settings p.muted { margin: 6px 0 0; }
+
 .status { min-height: 1.2em; font-size: 13px; color: #9aa0a6; }
 .status.ok { color: #4ade80; }
 .status.warn { color: #fbbf24; }

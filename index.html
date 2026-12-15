@@ -24,11 +24,14 @@
 
           <div id="host-on" hidden>
             <dl class="info">
-              <dt>Adres</dt>
+              <dt id="host-id-label">Kimlik</dt>
+              <dd id="host-id" class="mono big"></dd>
+              <dt>Yerel adres</dt>
               <dd id="host-addr" class="mono"></dd>
               <dt>Parola</dt>
               <dd id="host-pass" class="mono big"></dd>
             </dl>
+            <p id="relay-status" class="status"></p>
             <p id="host-status" class="status"></p>
             <button id="host-stop" class="danger">Paylaşımı durdur</button>
           </div>
@@ -36,11 +39,11 @@
 
         <div class="card">
           <h2>Başka bilgisayara bağlan</h2>
-          <p class="muted">Paylaşım yapan bilgisayarın adresini ve parolasını gir.</p>
+          <p class="muted">Paylaşım yapan bilgisayarın kimliğini (veya yerel ağdaki adresini) ve parolasını gir.</p>
           <form id="connect-form">
             <label>
-              Adres
-              <input id="addr" placeholder="192.168.1.20" autocomplete="off" required />
+              Kimlik veya adres
+              <input id="addr" placeholder="482 913 557 veya 192.168.1.20" autocomplete="off" required />
             </label>
             <label>
               Parola
@@ -51,6 +54,17 @@
           <p id="connect-error" class="error"></p>
         </div>
       </div>
+
+      <details class="settings">
+        <summary>Gelişmiş</summary>
+        <label>
+          Relay sunucusu
+          <input id="relay" placeholder="relay.ornek.com veya 127.0.0.1" autocomplete="off" />
+        </label>
+        <p class="muted">
+          Farklı ağlardaki bilgisayarlar bu sunucu üzerinden bağlanır. Boş bırakılırsa yalnızca yerel ağ kullanılır.
+        </p>
+      </details>
     </section>
 
     <!-- Remote screen -->

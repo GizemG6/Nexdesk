@@ -1,0 +1,15 @@
+[package]
+name = "nexdesk-relay"
+version = "0.1.0"
+description = "Nexdesk relay server: connects hosts and viewers on different networks"
+edition = "2024"
+
+[dependencies]
+tokio = { version = "1.54.2", features = ["net", "io-util", "sync", "time", "macros", "rt-multi-thread", "signal"] }
+rand = "0.10.5"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+strip = true

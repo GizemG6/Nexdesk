@@ -4,10 +4,28 @@ import { listen } from "@tauri-apps/api/event";
 const $ = <T extends HTMLElement>(sel: string) => document.querySelector<T>(sel)!;
 
 // ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+
+// Relay server address, remembered between launches.
+const relayInput = $<HTMLInputElement>("#relay");
+const RELAY_KEY = "nexdesk.relay";
+try {
+  relayInput.value = localStorage.getItem(RELAY_KEY) ?? "";
+} catch {}
+relayInput.addEventListener("change", () => {
+  try {
+    localStorage.setItem(RELAY_KEY, relayInput.value.trim());
+  } catch {}
+});
+const relayAddress = () => relayInput.value.trim();
+
+// ---------------------------------------------------------------------------
 // Host (share this computer)
 // ---------------------------------------------------------------------------
 
-type HostInfo = { addresses: string[]; port: number; password: string };
+type HostInfo = { addresses: string[]; port: number; password: string; id: string | null };
+type RelayStatus = { state: "connecting" } | { state: "online" } | { state: "offline"; error: string };
 type HostStatus =
   | { state: "waiting" }
   | { state: "connected"; peer: string }
@@ -15,10 +33,16 @@ type HostStatus =
   | { state: "disconnected"; peer: string; reason: string };
 
 const hostStatusEl = $("#host-status");
+const relayStatusEl = $("#relay-status");
 
 $("#host-start").addEventListener("click", async () => {
   try {
-    const info = await invoke<HostInfo>("start_host");
+    const info = await invoke<HostInfo>("start_host", { relay: relayAddress() });
+    // The ID row only exists when a relay is configured.
+    $("#host-id").textContent = info.id ?? "";
+    $("#host-id").hidden = $("#host-id-label").hidden = info.id === null;
+    relayStatusEl.hidden = info.id === null;
+    relayStatusEl.textContent = "";
     $("#host-addr").textContent =
       info.addresses.length > 0 ? info.addresses.join("  /  ") : "(ağ adresi bulunamadı)";
     $("#host-pass").textContent = info.password;
@@ -33,6 +57,23 @@ $("#host-stop").addEventListener("click", async () => {
   await invoke("stop_host");
   $("#host-on").hidden = true;
   $("#host-off").hidden = false;
+});
+
+listen<RelayStatus>("relay-status", ({ payload: s }) => {
+  relayStatusEl.className = "status";
+  switch (s.state) {
+    case "connecting":
+      relayStatusEl.textContent = "İnternet: relay sunucusuna bağlanılıyor…";
+      break;
+    case "online":
+      relayStatusEl.textContent = "🌐 İnternet: kimlikle bağlanılabilir";
+      relayStatusEl.classList.add("ok");
+      break;
+    case "offline":
+      relayStatusEl.textContent = `⚠️ İnternet: ${s.error} (yeniden deneniyor)`;
+      relayStatusEl.classList.add("warn");
+      break;
+  }
 });
 
 listen<HostStatus>("host-status", ({ payload: s }) => {
@@ -149,7 +190,7 @@ $<HTMLFormElement>("#connect-form").addEventListener("submit", async (ev) => {
   btn.textContent = "Bağlanıyor…";
   connectError.textContent = "";
   try {
-    await invoke("connect", { address, password, onFrame });
+    await invoke("connect", { address, password, relay: relayAddress(), onFrame });
     showRemote(address);
   } catch (e) {
     connectError.textContent = String(e);

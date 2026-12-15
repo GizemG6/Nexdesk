@@ -1,17 +1,24 @@
 mod capture;
 mod host;
+mod identity;
 mod input;
 mod protocol;
+mod relay;
 mod secure;
 mod viewer;
 
+/// Relay wire format, shared with the relay server crate.
+#[path = "../../relay/src/proto.rs"]
+mod relay_proto;
+
 use serde::Serialize;
 use std::sync::Mutex;
-use tauri::{ipc::Channel, ipc::InvokeResponseBody, AppHandle, State};
+use tauri::{ipc::Channel, ipc::InvokeResponseBody, AppHandle, Manager, State};
 
 #[derive(Default)]
 struct AppState {
-    host: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    /// LAN acceptor, session loop and relay link of the running share.
+    host: Mutex<Vec<tauri::async_runtime::JoinHandle<()>>>,
     viewer: Mutex<Option<viewer::ViewerConn>>,
 }
 
@@ -20,6 +27,8 @@ struct HostInfo {
     addresses: Vec<String>,
     port: u16,
     password: String,
+    /// Device ID for connections through the relay (None when no relay is set).
+    id: Option<String>,
 }
 
 /// This machine's IPv4 addresses on the local network (where other PCs can connect).
@@ -36,8 +45,8 @@ fn local_ipv4_addresses() -> Vec<String> {
 }
 
 #[tauri::command]
-async fn start_host(app: AppHandle, state: State<'_, AppState>) -> Result<HostInfo, String> {
-    if state.host.lock().unwrap().is_some() {
+async fn start_host(relay: String, app: AppHandle, state: State<'_, AppState>) -> Result<HostInfo, String> {
+    if !state.host.lock().unwrap().is_empty() {
         return Err("Paylaşım zaten açık".into());
     }
     let port = protocol::DEFAULT_PORT;
@@ -49,15 +58,31 @@ async fn start_host(app: AppHandle, state: State<'_, AppState>) -> Result<HostIn
     let (tls, fingerprint) = secure::host_tls()?;
     let config = host::HostConfig { password: password.clone(), tls, fingerprint };
 
-    let task = tauri::async_runtime::spawn(host::serve(listener, config, app));
-    *state.host.lock().unwrap() = Some(task);
+    // LAN and relay connections share one queue, so only one Viewer is served at a time.
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let mut tasks = vec![
+        tauri::async_runtime::spawn(host::accept_lan(listener, tx.clone())),
+        tauri::async_runtime::spawn(host::serve(rx, config, app.clone())),
+    ];
 
-    Ok(HostInfo { addresses: local_ipv4_addresses(), port, password })
+    let relay = relay.trim().to_string();
+    let id = if relay.is_empty() {
+        None
+    } else {
+        let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+        let identity = identity::load_or_create(&dir);
+        let id = identity::format_id(identity.id);
+        tasks.push(tauri::async_runtime::spawn(relay::host_link(relay, identity, tx, app)));
+        Some(id)
+    };
+    *state.host.lock().unwrap() = tasks;
+
+    Ok(HostInfo { addresses: local_ipv4_addresses(), port, password, id })
 }
 
 #[tauri::command]
 fn stop_host(state: State<'_, AppState>) {
-    if let Some(task) = state.host.lock().unwrap().take() {
+    for task in state.host.lock().unwrap().drain(..) {
         task.abort();
     }
 }
@@ -66,12 +91,13 @@ fn stop_host(state: State<'_, AppState>) {
 async fn connect(
     address: String,
     password: String,
+    relay: String,
     on_frame: Channel<InvokeResponseBody>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     disconnect(state.clone());
-    let conn = viewer::connect(&address, &password, on_frame, app).await?;
+    let conn = viewer::connect(&address, &password, &relay, on_frame, app).await?;
     *state.viewer.lock().unwrap() = Some(conn);
     Ok(())
 }

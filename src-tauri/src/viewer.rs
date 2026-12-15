@@ -1,8 +1,9 @@
-//! Viewer mode: connects to a Host, forwards incoming frames to the UI and
-//! sends mouse/keyboard events from the UI to the Host.
+//! Viewer mode: connects to a Host (directly or through the relay), forwards
+//! incoming frames to the UI and sends mouse/keyboard events from the UI to the Host.
 
 use crate::protocol::*;
 use crate::secure::{self, Pake};
+use crate::{identity, relay};
 use std::time::Duration;
 use tauri::{ipc::Channel, ipc::InvokeResponseBody, AppHandle, Emitter};
 use tokio::io::{ReadHalf, WriteHalf};
@@ -21,6 +22,16 @@ fn with_default_port(addr: &str) -> String {
 
 type TlsStream = tokio_rustls::client::TlsStream<TcpStream>;
 type Halves = (ReadHalf<TlsStream>, WriteHalf<TlsStream>);
+
+async fn connect_direct(address: &str) -> Result<TcpStream, String> {
+    let addr = with_default_port(address);
+    let stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(&addr))
+        .await
+        .map_err(|_| format!("{addr} adresine bağlanılamadı (zaman aşımı)"))?
+        .map_err(|e| format!("{addr} adresine bağlanılamadı: {e}"))?;
+    stream.set_nodelay(true).map_err(|e| e.to_string())?;
+    Ok(stream)
+}
 
 /// Sets up TLS, then performs mutual authentication with SPAKE2 + channel binding.
 async fn handshake(stream: TcpStream, password: &str) -> Result<Halves, String> {
@@ -57,18 +68,19 @@ async fn handshake(stream: TcpStream, password: &str) -> Result<Halves, String> 
     }
 }
 
+/// Connects to `target`: a 9-digit device ID goes through the relay, anything
+/// else is treated as a LAN address.
 pub async fn connect(
-    address: &str,
+    target: &str,
     password: &str,
+    relay: &str,
     frames: Channel<InvokeResponseBody>,
     app: AppHandle,
 ) -> Result<ViewerConn, String> {
-    let addr = with_default_port(address);
-    let stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(&addr))
-        .await
-        .map_err(|_| format!("{addr} adresine bağlanılamadı (zaman aşımı)"))?
-        .map_err(|e| format!("{addr} adresine bağlanılamadı: {e}"))?;
-    stream.set_nodelay(true).map_err(|e| e.to_string())?;
+    let stream = match identity::parse_id(target) {
+        Some(id) => relay::viewer_connect(relay, id).await?,
+        None => connect_direct(target).await?,
+    };
 
     // One time limit for the whole handshake (TLS + authentication).
     let (mut rd, mut wr) = tokio::time::timeout(Duration::from_secs(10), handshake(stream, password))
