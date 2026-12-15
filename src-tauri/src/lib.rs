@@ -2,6 +2,7 @@ mod capture;
 mod host;
 mod input;
 mod protocol;
+mod secure;
 mod viewer;
 
 use serde::Serialize;
@@ -21,7 +22,7 @@ struct HostInfo {
     password: String,
 }
 
-/// Bu bilgisayarın yerel ağdaki IPv4 adresleri (diğer PC'nin bağlanacağı adresler).
+/// This machine's IPv4 addresses on the local network (where other PCs can connect).
 fn local_ipv4_addresses() -> Vec<String> {
     let mut ips: Vec<String> = local_ip_address::list_afinet_netifas()
         .unwrap_or_default()
@@ -43,10 +44,12 @@ async fn start_host(app: AppHandle, state: State<'_, AppState>) -> Result<HostIn
     let listener = host::bind(port)
         .await
         .map_err(|e| format!("{port} portu açılamadı: {e}"))?;
-    // Her oturumda yeni, 6 haneli tek kullanımlık parola.
+    // A fresh one-time 6-digit password and a fresh TLS certificate for every session.
     let password = format!("{:06}", rand::random_range(0..1_000_000u32));
+    let (tls, fingerprint) = secure::host_tls()?;
+    let config = host::HostConfig { password: password.clone(), tls, fingerprint };
 
-    let task = tauri::async_runtime::spawn(host::serve(listener, password.clone(), app));
+    let task = tauri::async_runtime::spawn(host::serve(listener, config, app));
     *state.host.lock().unwrap() = Some(task);
 
     Ok(HostInfo { addresses: local_ipv4_addresses(), port, password })
@@ -95,5 +98,5 @@ pub fn run() {
         .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![start_host, stop_host, connect, disconnect, send_input])
         .run(tauri::generate_context!())
-        .expect("Nexdesk başlatılırken hata oluştu");
+        .expect("error while starting Nexdesk");
 }

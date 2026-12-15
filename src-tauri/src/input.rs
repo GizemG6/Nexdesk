@@ -1,14 +1,14 @@
-//! Viewer'dan gelen fare/klavye olaylarını Host bilgisayarda uygular.
+//! Applies mouse/keyboard events from the Viewer on the Host machine.
 //!
-//! `Enigo` bazı platformlarda iş parçacıkları arasında taşınamadığı için
-//! (macOS), tüm olaylar tek bir özel iş parçacığında işlenir.
+//! `Enigo` cannot be moved between threads on some platforms (macOS),
+//! so all events are handled on one dedicated thread.
 
 use crate::capture::Geometry;
 use crate::protocol::{InputEvent, MouseButton};
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use std::sync::mpsc::{self, Sender};
 
-/// Girdi iş parçacığını başlatır. Dönen `Sender` bırakıldığında iş parçacığı biter.
+/// Starts the input thread. The thread exits when the returned `Sender` is dropped.
 pub fn spawn_input_thread(geo: Geometry) -> Sender<InputEvent> {
     let (tx, rx) = mpsc::channel::<InputEvent>();
     std::thread::Builder::new()
@@ -17,17 +17,17 @@ pub fn spawn_input_thread(geo: Geometry) -> Sender<InputEvent> {
             let mut enigo = match Enigo::new(&Settings::default()) {
                 Ok(e) => e,
                 Err(e) => {
-                    eprintln!("[input] Enigo başlatılamadı: {e}");
+                    eprintln!("[input] failed to initialize Enigo: {e}");
                     return;
                 }
             };
             for ev in rx {
                 if let Err(e) = apply(&mut enigo, geo, ev) {
-                    eprintln!("[input] olay uygulanamadı: {e}");
+                    eprintln!("[input] failed to apply event: {e}");
                 }
             }
         })
-        .expect("girdi iş parçacığı başlatılamadı");
+        .expect("failed to spawn input thread");
     tx
 }
 
@@ -57,7 +57,7 @@ fn apply(enigo: &mut Enigo, geo: Geometry, ev: InputEvent) -> Result<(), enigo::
         }
         InputEvent::Key { key, down } => match map_key(&key) {
             Some(k) => enigo.key(k, direction(down)),
-            None => Ok(()), // Tanımadığımız tuşu sessizce yok say.
+            None => Ok(()), // Silently ignore keys we do not recognize.
         },
     }
 }
@@ -66,7 +66,7 @@ fn direction(down: bool) -> Direction {
     if down { Direction::Press } else { Direction::Release }
 }
 
-/// Tarayıcının `KeyboardEvent.key` değerini Enigo tuşuna çevirir.
+/// Maps the browser's `KeyboardEvent.key` value to an Enigo key.
 fn map_key(key: &str) -> Option<Key> {
     Some(match key {
         "Enter" => Key::Return,
@@ -100,7 +100,7 @@ fn map_key(key: &str) -> Option<Key> {
         "F10" => Key::F10,
         "F11" => Key::F11,
         "F12" => Key::F12,
-        // Tek karakterli tuşlar (harf, rakam, noktalama, ç/ğ/ş...).
+        // Single-character keys (letters, digits, punctuation, ç/ğ/ş...).
         k => {
             let mut chars = k.chars();
             match (chars.next(), chars.next()) {

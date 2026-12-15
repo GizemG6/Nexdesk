@@ -1,13 +1,15 @@
-//! Host modu: bir TCP portunu dinler, bağlanan Viewer'ı parolayla doğrular,
-//! ekran görüntülerini gönderir ve gelen fare/klavye olaylarını uygular.
+//! Host mode: listens on a TCP port, authenticates the connecting Viewer with
+//! the password, streams screen frames and applies incoming mouse/keyboard events.
 
+use crate::secure::{Fingerprint, Pake};
 use crate::{capture, input, protocol::*};
 use serde::Serialize;
 use std::{io, net::SocketAddr, time::Duration};
 use tauri::{AppHandle, Emitter};
 use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::TlsAcceptor;
 
-/// En fazla bu kadar fps gönder (CPU'yu boşuna yakmamak için).
+/// Send at most this many frames per second (avoid burning CPU for nothing).
 const MAX_FPS: u64 = 30;
 const JPEG_QUALITY: u8 = 60;
 
@@ -24,25 +26,33 @@ fn emit(app: &AppHandle, status: HostStatus) {
     let _ = app.emit("host-status", status);
 }
 
-/// Portu açar. Hata (ör. port kullanımda) burada döner ki arayüz gösterebilsin.
+/// Opens the port. Errors (e.g. port in use) are returned here so the UI can show them.
 pub async fn bind(port: u16) -> io::Result<TcpListener> {
     TcpListener::bind(("0.0.0.0", port)).await
 }
 
-/// Bağlantıları sırayla kabul eder; aynı anda tek Viewer'a hizmet verir.
-pub async fn serve(listener: TcpListener, password: String, app: AppHandle) {
+/// Fixed settings of one sharing session.
+pub struct HostConfig {
+    pub password: String,
+    pub tls: TlsAcceptor,
+    /// Fingerprint of our own TLS certificate (for channel binding).
+    pub fingerprint: Fingerprint,
+}
+
+/// Accepts connections one after another; serves a single Viewer at a time.
+pub async fn serve(listener: TcpListener, config: HostConfig, app: AppHandle) {
     emit(&app, HostStatus::Waiting);
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(x) => x,
             Err(e) => {
-                eprintln!("[host] accept hatası: {e}");
+                eprintln!("[host] accept failed: {e}");
                 continue;
             }
         };
         let peer_s = peer.to_string();
-        let reason = match handle_client(stream, peer, &password, &app).await {
-            Ok(()) => "bağlantı kapandı".to_string(),
+        let reason = match handle_client(stream, peer, &config, &app).await {
+            Ok(()) => "connection closed".to_string(),
             Err(e) => e.to_string(),
         };
         emit(&app, HostStatus::Disconnected { peer: peer_s, reason });
@@ -50,29 +60,52 @@ pub async fn serve(listener: TcpListener, password: String, app: AppHandle) {
     }
 }
 
-async fn handle_client(stream: TcpStream, peer: SocketAddr, password: &str, app: &AppHandle) -> io::Result<()> {
-    stream.set_nodelay(true)?;
-    let (mut rd, mut wr) = stream.into_split();
+/// Time limit for each authentication stage.
+const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 
-    // --- Kimlik doğrulama ---
-    let challenge: [u8; 32] = rand::random();
-    write_message(&mut wr, &Message::Challenge(challenge)).await?;
-    let ok = match tokio::time::timeout(Duration::from_secs(10), read_message(&mut rd)).await {
-        Ok(Ok(Message::Auth(resp))) => verify_auth(password, &challenge, &resp),
-        Ok(Ok(_)) => false,
-        Ok(Err(e)) => return Err(e),
-        Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "doğrulama zaman aşımı")),
-    };
-    write_message(&mut wr, &Message::AuthResult(ok)).await?;
-    if !ok {
+fn timed_out() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "authentication timed out")
+}
+
+async fn handle_client(stream: TcpStream, peer: SocketAddr, config: &HostConfig, app: &AppHandle) -> io::Result<()> {
+    stream.set_nodelay(true)?;
+
+    // --- TLS ---
+    let tls = tokio::time::timeout(AUTH_TIMEOUT, config.tls.accept(stream))
+        .await
+        .map_err(|_| timed_out())??;
+    let (mut rd, mut wr) = tokio::io::split(tls);
+
+    // --- Authentication (SPAKE2 + channel binding) ---
+    let key = tokio::time::timeout(AUTH_TIMEOUT, async {
+        let Message::Pake(viewer_msg) = read_message_limited(&mut rd, MAX_HANDSHAKE_LEN).await? else {
+            return Err(io::Error::other("unexpected message"));
+        };
+        let (pake, host_msg) = Pake::start_host(&config.password);
+        write_message(&mut wr, &Message::Pake(host_msg)).await?;
+        let key = pake.finish(&viewer_msg).map_err(io::Error::other)?;
+
+        let Message::Confirm(tag) = read_message_limited(&mut rd, MAX_HANDSHAKE_LEN).await? else {
+            return Err(io::Error::other("unexpected message"));
+        };
+        Ok((key.verify_viewer_confirm(&config.fingerprint, &tag)).then_some(key))
+    })
+    .await
+    .map_err(|_| timed_out())??;
+
+    let Some(key) = key else {
+        // Wrong password — or someone is in the middle (fingerprint mismatch).
+        let _ = write_message(&mut wr, &Message::AuthResult(false)).await;
         emit(app, HostStatus::AuthFailed { peer: peer.to_string() });
-        // Kaba kuvvet denemelerini yavaşlat.
+        // Slow down brute-force attempts.
         tokio::time::sleep(Duration::from_secs(2)).await;
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "parola yanlış"));
-    }
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "wrong password"));
+    };
+    // Prove that we know the password too (so the Viewer never talks to a fake Host).
+    write_message(&mut wr, &Message::Confirm(key.host_confirm(&config.fingerprint))).await?;
     emit(app, HostStatus::Connected { peer: peer.to_string() });
 
-    // --- Oturum ---
+    // --- Session ---
     let geo = capture::primary_geometry().map_err(io::Error::other)?;
     let input_tx = input::spawn_input_thread(geo);
 
@@ -80,7 +113,7 @@ async fn handle_client(stream: TcpStream, peer: SocketAddr, password: &str, app:
         loop {
             if let Message::Input(ev) = read_message(&mut rd).await? {
                 if input_tx.send(ev).is_err() {
-                    return Err(io::Error::other("girdi iş parçacığı durdu"));
+                    return Err(io::Error::other("input thread stopped"));
                 }
             }
         }
@@ -91,10 +124,10 @@ async fn handle_client(stream: TcpStream, peer: SocketAddr, password: &str, app:
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             ticker.tick().await;
-            // Yakalama + sıkıştırma CPU-yoğun ve bloklayan iş: ayrı havuzda çalışsın.
+            // Capture + encoding is CPU-heavy, blocking work: run it on the blocking pool.
             let frame = tokio::task::spawn_blocking(move || {
                 let jpeg = capture::capture_jpeg(JPEG_QUALITY)?;
-                // Yakalanan görüntüde imleç yok; konumunu ayrıca gönderiyoruz.
+                // The captured image has no cursor; send its position separately.
                 Ok::<_, String>(encode_frame(capture::cursor_position(&geo), &jpeg))
             })
             .await
@@ -104,7 +137,7 @@ async fn handle_client(stream: TcpStream, peer: SocketAddr, password: &str, app:
         }
     };
 
-    // Taraflardan biri hata verirse (ör. bağlantı koptu) ikisi de durur.
+    // If either side fails (e.g. the connection drops), both stop.
     tokio::select! {
         r = reader => r,
         w = writer => w,

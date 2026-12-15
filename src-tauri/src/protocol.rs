@@ -1,40 +1,42 @@
-//! Host ile Viewer arasındaki tel protokolü.
+//! Wire protocol between Host and Viewer.
 //!
-//! Her mesaj: `[u32 uzunluk (big-endian)][u8 tür][yük]`
-//! Uzunluk, tür baytı + yük boyutudur.
+//! Every message: `[u32 length (big-endian)][u8 tag][payload]`
+//! The length covers the tag byte plus the payload.
 //!
-//! Bağlantı akışı:
-//!   Host   → Viewer : Challenge(32 bayt rastgele)
-//!   Viewer → Host   : Auth(HMAC-SHA256(parola, challenge))
-//!   Host   → Viewer : AuthResult(ok)
-//!   ardından Host → Frame(jpeg)...  ve  Viewer → Input(olay)...
+//! All messages travel inside TLS (see `secure.rs`). Connection flow:
+//!   Viewer → Host   : Pake(SPAKE2 message)
+//!   Host   → Viewer : Pake(SPAKE2 message)
+//!   Viewer → Host   : Confirm(viewer confirmation)
+//!   Host   → Viewer : Confirm(host confirmation)  — or AuthResult(false) on a wrong password
+//!   then Host → Frame(...)...  and  Viewer → Input(event)...
 
-use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
 use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const DEFAULT_PORT: u16 = 7070;
-/// Kötü niyetli/bozuk bir karşı tarafın bizi devasa tampon ayırmaya zorlamasını engeller.
+/// Keeps a malicious or broken peer from making us allocate a huge buffer.
 const MAX_MESSAGE_LEN: usize = 32 * 1024 * 1024;
+/// Largest message accepted before authentication completes, so an
+/// unauthenticated peer cannot make us allocate large buffers.
+pub const MAX_HANDSHAKE_LEN: usize = 1024;
 
-const TAG_CHALLENGE: u8 = 1;
-const TAG_AUTH: u8 = 2;
+const TAG_PAKE: u8 = 1;
+const TAG_CONFIRM: u8 = 2;
 const TAG_AUTH_RESULT: u8 = 3;
 const TAG_FRAME: u8 = 4;
 const TAG_INPUT: u8 = 5;
 
-/// Viewer'dan Host'a giden fare/klavye olayı. Arayüzden JSON olarak gelir.
+/// Mouse/keyboard event sent from Viewer to Host. Arrives from the UI as JSON.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum InputEvent {
-    /// x, y: ekran üzerindeki konum, 0.0–1.0 arası (çözünürlükten bağımsız).
+    /// x, y: position on screen, 0.0–1.0 (resolution independent).
     MouseMove { x: f64, y: f64 },
     MouseButton { button: MouseButton, down: bool },
-    /// Tekerlek "çentik" sayısı; pozitif = aşağı / sağa.
+    /// Number of wheel "notches"; positive = down / right.
     Scroll { dx: i32, dy: i32 },
-    /// `key`: tarayıcıdaki KeyboardEvent.key ("a", "Enter", "Shift"...)
+    /// `key`: the browser's KeyboardEvent.key ("a", "Enter", "Shift"...)
     Key { key: String, down: bool },
 }
 
@@ -48,19 +50,19 @@ pub enum MouseButton {
 
 #[derive(Debug)]
 pub enum Message {
-    Challenge([u8; 32]),
-    Auth([u8; 32]),
+    Pake(Vec<u8>),
+    Confirm([u8; 32]),
     AuthResult(bool),
-    /// Tel üzerindeki yük: `[f32 imleç x][f32 imleç y][jpeg]` (big-endian).
-    /// Viewer bu yükü olduğu gibi arayüze iletir; arayüz başlığı kendisi çözer.
+    /// Payload on the wire: `[f32 cursor x][f32 cursor y][jpeg]` (big-endian).
+    /// The Viewer passes it to the UI as-is; the UI decodes the header itself.
     Frame(Vec<u8>),
     Input(InputEvent),
 }
 
-/// Kare başlığı boyutu (imleç x + y).
+/// Frame header size (cursor x + y).
 pub const FRAME_HEADER_LEN: usize = 8;
 
-/// Kare yükünü oluşturur. `cursor`: 0–1 arası konum; ekran dışındaysa `None`.
+/// Builds a frame payload. `cursor`: position in 0–1, or `None` when off screen.
 pub fn encode_frame(cursor: Option<(f32, f32)>, jpeg: &[u8]) -> Vec<u8> {
     let (x, y) = cursor.unwrap_or((-1.0, -1.0));
     let mut buf = Vec::with_capacity(FRAME_HEADER_LEN + jpeg.len());
@@ -72,13 +74,13 @@ pub fn encode_frame(cursor: Option<(f32, f32)>, jpeg: &[u8]) -> Vec<u8> {
 
 pub async fn write_message<W: AsyncWrite + Unpin>(w: &mut W, msg: &Message) -> io::Result<()> {
     let (tag, payload): (u8, std::borrow::Cow<[u8]>) = match msg {
-        Message::Challenge(n) => (TAG_CHALLENGE, n[..].into()),
-        Message::Auth(m) => (TAG_AUTH, m[..].into()),
+        Message::Pake(m) => (TAG_PAKE, m[..].into()),
+        Message::Confirm(t) => (TAG_CONFIRM, t[..].into()),
         Message::AuthResult(ok) => (TAG_AUTH_RESULT, vec![*ok as u8].into()),
         Message::Frame(jpeg) => (TAG_FRAME, jpeg[..].into()),
         Message::Input(ev) => (TAG_INPUT, serde_json::to_vec(ev)?.into()),
     };
-    let len = u32::try_from(payload.len() + 1).map_err(|_| io::Error::other("mesaj çok büyük"))?;
+    let len = u32::try_from(payload.len() + 1).map_err(|_| io::Error::other("message too large"))?;
     w.write_all(&len.to_be_bytes()).await?;
     w.write_u8(tag).await?;
     w.write_all(&payload).await?;
@@ -86,45 +88,34 @@ pub async fn write_message<W: AsyncWrite + Unpin>(w: &mut W, msg: &Message) -> i
 }
 
 pub async fn read_message<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Message> {
+    read_message_limited(r, MAX_MESSAGE_LEN).await
+}
+
+pub async fn read_message_limited<R: AsyncRead + Unpin>(r: &mut R, max_len: usize) -> io::Result<Message> {
     let len = r.read_u32().await? as usize;
-    if len == 0 || len > MAX_MESSAGE_LEN {
-        return Err(bad_data(format!("geçersiz mesaj uzunluğu: {len}")));
+    if len == 0 || len > max_len {
+        return Err(bad_data(format!("invalid message length: {len}")));
     }
     let tag = r.read_u8().await?;
     let mut payload = vec![0u8; len - 1];
     r.read_exact(&mut payload).await?;
 
     Ok(match tag {
-        TAG_CHALLENGE => Message::Challenge(to_32(&payload)?),
-        TAG_AUTH => Message::Auth(to_32(&payload)?),
+        TAG_PAKE => Message::Pake(payload),
+        TAG_CONFIRM => Message::Confirm(to_32(&payload)?),
         TAG_AUTH_RESULT => Message::AuthResult(payload.first() == Some(&1)),
         TAG_FRAME if payload.len() >= FRAME_HEADER_LEN => Message::Frame(payload),
-        TAG_FRAME => return Err(bad_data("kare başlığı eksik")),
+        TAG_FRAME => return Err(bad_data("frame header missing")),
         TAG_INPUT => Message::Input(serde_json::from_slice(&payload).map_err(bad_data)?),
-        other => return Err(bad_data(format!("bilinmeyen mesaj türü: {other}"))),
+        other => return Err(bad_data(format!("unknown message tag: {other}"))),
     })
 }
 
 fn to_32(b: &[u8]) -> io::Result<[u8; 32]> {
-    b.try_into().map_err(|_| bad_data("32 bayt bekleniyordu"))
+    b.try_into().map_err(|_| bad_data("expected 32 bytes"))
 }
 
 fn bad_data(e: impl ToString) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, e.to_string())
 }
 
-type HmacSha256 = Hmac<Sha256>;
-
-/// Parolanın kendisini ağa göndermeden, bildiğimizi kanıtlayan imza.
-pub fn auth_response(password: &str, challenge: &[u8; 32]) -> [u8; 32] {
-    let mut mac = HmacSha256::new_from_slice(password.as_bytes()).expect("HMAC her uzunlukta anahtar kabul eder");
-    mac.update(challenge);
-    mac.finalize().into_bytes().into()
-}
-
-/// Sabit zamanlı karşılaştırma (zamanlama saldırılarına karşı).
-pub fn verify_auth(password: &str, challenge: &[u8; 32], response: &[u8; 32]) -> bool {
-    let mut mac = HmacSha256::new_from_slice(password.as_bytes()).expect("HMAC her uzunlukta anahtar kabul eder");
-    mac.update(challenge);
-    mac.verify_slice(response).is_ok()
-}

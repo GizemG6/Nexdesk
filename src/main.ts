@@ -4,7 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 const $ = <T extends HTMLElement>(sel: string) => document.querySelector<T>(sel)!;
 
 // ---------------------------------------------------------------------------
-// Host (bu bilgisayarı paylaş)
+// Host (share this computer)
 // ---------------------------------------------------------------------------
 
 type HostInfo = { addresses: string[]; port: number; password: string };
@@ -50,13 +50,13 @@ listen<HostStatus>("host-status", ({ payload: s }) => {
       hostStatusEl.classList.add("warn");
       break;
     case "disconnected":
-      console.log(`[host] ${s.peer} ayrıldı: ${s.reason}`);
+      console.log(`[host] ${s.peer} disconnected: ${s.reason}`);
       break;
   }
 });
 
 // ---------------------------------------------------------------------------
-// Viewer (başka bilgisayara bağlan)
+// Viewer (connect to another computer)
 // ---------------------------------------------------------------------------
 
 const canvas = $<HTMLCanvasElement>("#screen");
@@ -80,20 +80,20 @@ function showHome(error = "") {
   connectError.textContent = error;
 }
 
-// Kare çizimi: çizim sürerken yeni kare gelirse yalnızca en sonuncusunu tut
-// (eski kareleri biriktirip gecikme yaratmamak için).
+// Frame drawing: if new frames arrive while drawing, keep only the latest one
+// (queuing old frames would only add latency).
 let pending: ArrayBuffer | null = null;
 let drawing = false;
 
-// Kare yükü: [f32 imleç x][f32 imleç y][jpeg] (big-endian, x/y 0–1, ekran dışında -1)
+// Frame payload: [f32 cursor x][f32 cursor y][jpeg] (big-endian, x/y in 0–1, -1 when off screen)
 const FRAME_HEADER_LEN = 8;
 
-// Standart ok imleci (sivri ucu 0,0'da), 1x boyutta piksel cinsinden.
+// Standard arrow cursor (tip at 0,0), in pixels at 1x scale.
 const CURSOR_PATH = new Path2D("M0 0 L0 17 L4.5 13 L7.5 20 L10.5 18.7 L7.5 11.8 L13 11.8 Z");
 
 function drawCursor(nx: number, ny: number) {
   if (nx < 0 || ny < 0) return;
-  // Görüntü küçültülerek gösteriliyor olsa da imleç ekranda hep aynı boyutta görünsün.
+  // Keep the cursor the same on-screen size even when the image is scaled down.
   const scale = canvas.width / canvas.getBoundingClientRect().width;
   ctx.save();
   ctx.translate(nx * canvas.width, ny * canvas.height);
@@ -127,7 +127,7 @@ async function drawLoop() {
       drawCursor(cx, cy);
       frames++;
     } catch (e) {
-      console.warn("kare çözülemedi", e);
+      console.warn("failed to decode frame", e);
     }
   }
   drawing = false;
@@ -174,7 +174,7 @@ setInterval(() => {
 }, 1000);
 
 // ---------------------------------------------------------------------------
-// Fare ve klavye → Host
+// Mouse and keyboard → Host
 // ---------------------------------------------------------------------------
 
 function send(event: object) {
@@ -182,7 +182,7 @@ function send(event: object) {
   invoke("send_input", { event }).catch(() => {});
 }
 
-// Fare hareketini kare başına bir kez gönder (her piksel için değil).
+// Send mouse movement once per animation frame (not for every pixel).
 let lastMove: { x: number; y: number } | null = null;
 canvas.addEventListener("mousemove", (e) => {
   const r = canvas.getBoundingClientRect();
@@ -220,7 +220,7 @@ canvas.addEventListener(
   { passive: false },
 );
 
-// Klavye: tuşlar yalnızca uzak ekran odaktayken gönderilir.
+// Keyboard: keys are sent only while the remote screen has focus.
 for (const type of ["keydown", "keyup"] as const) {
   canvas.addEventListener(type, (e) => {
     e.preventDefault();
