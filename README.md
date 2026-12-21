@@ -1,12 +1,30 @@
-# Nexdesk
+<p align="center">
+  <img src="src-tauri/icons/128x128.png" width="96" alt="Nexdesk logo" />
+</p>
 
-**[English](#english) · [Türkçe](#türkçe)**
+<h1 align="center">Nexdesk</h1>
+
+<p align="center">
+  A lightweight, end-to-end encrypted remote desktop app written in Rust + Tauri 2.
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Rust-stable-orange?logo=rust" alt="Rust" />
+  <img src="https://img.shields.io/badge/Tauri-2-24C8DB?logo=tauri&logoColor=white" alt="Tauri 2" />
+  <img src="https://img.shields.io/badge/TypeScript-Vite-3178C6?logo=typescript&logoColor=white" alt="TypeScript" />
+  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS-lightgrey" alt="Windows | macOS" />
+  <img src="https://img.shields.io/badge/crypto-TLS%20%2B%20SPAKE2-success" alt="TLS + SPAKE2" />
+</p>
+
+<p align="center">
+  <b><a href="#english">English</a> · <a href="#türkçe">Türkçe</a></b>
+</p>
 
 ---
 
 ## English
 
-A lightweight, open remote desktop app for Windows and macOS, written in Rust + [Tauri 2](https://tauri.app).
+A lightweight, open remote desktop app for Windows and macOS, written in Rust + [Tauri 2](https://tauri.app). No accounts, no cloud service in the middle: you run the relay yourself, and it never sees your screen.
 
 > ⚠️ Early development. Works on the local network and, through a self-hosted relay server, across the internet.
 
@@ -29,6 +47,34 @@ A lightweight, open remote desktop app for Windows and macOS, written in Rust + 
 3. Both apps run the TLS + SPAKE2 handshake over the joined stream, exactly as on the LAN.
 
 A detailed technical analysis with diagrams is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+### Tech stack
+
+| Layer | Technology |
+|---|---|
+| Desktop shell | Tauri 2, TypeScript, Vite |
+| Screen capture | `xcap` + SIMD JPEG encoding (`jpeg-encoder`) |
+| Remote input | `enigo` (mouse and keyboard) |
+| Networking | `tokio` async TCP, custom binary protocol |
+| Security | `rustls` + `tokio-rustls`, `rcgen` self-signed certs, `spake2` PAKE, HMAC-SHA256 channel binding |
+| Relay server | Standalone Rust binary (`tokio`), no Tauri dependency |
+
+### Project structure
+
+```
+src/                 Frontend (TypeScript UI)
+src-tauri/src/
+  capture.rs         Screen capture and JPEG encoding
+  host.rs            Sharing side: streams frames, applies remote input
+  viewer.rs          Connecting side: receives frames, sends input
+  input.rs           Mouse/keyboard injection
+  secure.rs          TLS + SPAKE2 handshake and channel binding
+  protocol.rs        Wire format for frames and input events
+  identity.rs        Permanent 9-digit device ID and secret
+  relay.rs           Client side of the relay connection
+relay/               Standalone relay server
+docs/                Technical analysis (EN / TR)
+```
 
 ### Development
 
@@ -71,7 +117,7 @@ The relay limits connections per IP and protects each device ID with a per-devic
 
 ## Türkçe
 
-Windows ve macOS için açık, hafif bir uzak masaüstü uygulaması. Rust + [Tauri 2](https://tauri.app) ile yazılmıştır.
+Windows ve macOS için açık, hafif bir uzak masaüstü uygulaması. Rust + [Tauri 2](https://tauri.app) ile yazılmıştır. Hesap yok, arada bir bulut servisi yok: relay sunucusunu kendiniz çalıştırırsınız ve relay ekranınızı hiçbir zaman göremez.
 
 > ⚠️ Erken geliştirme aşamasında. Yerel ağda ve kendi kurduğunuz bir relay sunucusu üzerinden internette çalışır.
 
@@ -94,6 +140,34 @@ Windows ve macOS için açık, hafif bir uzak masaüstü uygulaması. Rust + [Ta
 3. İki uygulama, birleşen bağlantı üzerinden TLS + SPAKE2 el sıkışmasını yerel ağdakiyle aynı şekilde yapar.
 
 Diyagramlarla ayrıntılı teknik analiz: [docs/ARCHITECTURE.tr.md](docs/ARCHITECTURE.tr.md).
+
+### Teknolojiler
+
+| Katman | Teknoloji |
+|---|---|
+| Masaüstü kabuğu | Tauri 2, TypeScript, Vite |
+| Ekran yakalama | `xcap` + SIMD JPEG kodlama (`jpeg-encoder`) |
+| Uzaktan kontrol | `enigo` (fare ve klavye) |
+| Ağ | `tokio` ile asenkron TCP, özel ikili protokol |
+| Güvenlik | `rustls` + `tokio-rustls`, `rcgen` ile kendinden imzalı sertifika, `spake2` PAKE, HMAC-SHA256 kanal bağlama |
+| Relay sunucusu | Tauri'ye bağımlı olmayan bağımsız Rust programı (`tokio`) |
+
+### Proje yapısı
+
+```
+src/                 Arayüz (TypeScript)
+src-tauri/src/
+  capture.rs         Ekran yakalama ve JPEG kodlama
+  host.rs            Paylaşan taraf: kareleri gönderir, uzaktan girdiyi uygular
+  viewer.rs          Bağlanan taraf: kareleri alır, girdiyi gönderir
+  input.rs           Fare/klavye girdisi
+  secure.rs          TLS + SPAKE2 el sıkışması ve kanal bağlama
+  protocol.rs        Kare ve girdi olaylarının veri formatı
+  identity.rs        Kalıcı 9 haneli cihaz kimliği ve gizli anahtar
+  relay.rs           Relay bağlantısının istemci tarafı
+relay/               Bağımsız relay sunucusu
+docs/                Teknik analiz (EN / TR)
+```
 
 ### Geliştirme
 
