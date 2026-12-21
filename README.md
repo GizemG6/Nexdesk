@@ -14,6 +14,7 @@
   <img src="https://img.shields.io/badge/TypeScript-Vite-3178C6?logo=typescript&logoColor=white" alt="TypeScript" />
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS-lightgrey" alt="Windows | macOS" />
   <img src="https://img.shields.io/badge/crypto-TLS%20%2B%20SPAKE2-success" alt="TLS + SPAKE2" />
+  <img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT License" />
 </p>
 
 <p align="center">
@@ -205,3 +206,9 @@ Relay, IP başına bağlantı sayısını sınırlar ve her cihaz kimliğini cih
 - [ ] Yerel yakalama API'leri (DXGI / ScreenCaptureKit) ve H.264 video
 - [ ] Relay yedekli doğrudan eşler arası bağlantı (hole punching)
 - [ ] Çoklu monitör, pano paylaşımı, dosya transferi
+
+---
+
+## License / Lisans
+
+[MIT](LICENSE)

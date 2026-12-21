@@ -2,6 +2,7 @@
 name = "nexdesk-relay"
 version = "0.1.0"
 description = "Nexdesk relay server: connects hosts and viewers on different networks"
+license = "MIT"
 edition = "2024"
 
 [dependencies]
